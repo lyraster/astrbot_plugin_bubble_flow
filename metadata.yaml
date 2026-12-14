@@ -2,4 +2,4 @@ name: astrbot_plugin_bubble_flow
 desc: Generic AstrBot plugin for adaptive burst coalescing, pre-send preemption, and natural multi-bubble pacing (bubble-flow.v1).
 version: 0.3.0
 author: Nanagokyuu
-repo: https://github.com/Nanagokyuu/astrbot_plugin_bubble_flow
+repo: https://github.com/lyraster/astrbot_plugin_bubble_flow
