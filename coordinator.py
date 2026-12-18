@@ -198,6 +198,7 @@ class PreemptDecision:
     preempt: bool
     merged_count: int = 0
     preempt_round: int = 0
+    stale_token: bool = False
 
 
 @dataclass
@@ -853,7 +854,7 @@ class SessionFlightCoordinator:
         async with self._lock:
             flight = self._flights.get(umo)
             if flight is None or not flight.in_flight or flight.flight_token != token:
-                return PreemptDecision(preempt=False)
+                return PreemptDecision(preempt=False, stale_token=True)
             if not policy.preempt_before_send:
                 return PreemptDecision(preempt=False)
             if channel_type == "group" and not policy.enable_preempt_in_group:
@@ -1062,6 +1063,19 @@ class SessionFlightCoordinator:
             "preempt_count": flight.preempt_count,
             "total_watchdog_resets": flight.total_watchdog_resets,
         }
+
+    def has_active_sender(self, umo: str, sender_id: str) -> bool:
+        """Return True if `sender_id` currently owns a settling or in-flight turn in `umo`."""
+        sid = str(sender_id or "").strip()
+        if not sid:
+            return False
+        flight = self._flights.get(umo)
+        if flight is None or not (flight.settling or flight.in_flight or flight.idle_active):
+            return False
+        for item in (*flight.idle_items, *flight.active_items, *flight.burst_items):
+            if str(item.sender_id or "").strip() == sid:
+                return True
+        return False
 
     def stats(self) -> dict[str, int]:
         return {

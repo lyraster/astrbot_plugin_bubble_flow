@@ -108,6 +108,39 @@ class BubbleFlowPlugin(Star):
         if task is not None and not task.done():
             task.cancel()
 
+    async def _rollback_preempted_history(self, umo: str) -> None:
+        """Remove the unpublished user+assistant turn pair left behind when preempting a draft."""
+        cm = getattr(self.context, "conversation_manager", None)
+        if cm is None:
+            return
+        try:
+            cid = await cm.get_curr_conversation_id(umo)
+            if not cid:
+                return
+            conv = await cm.get_conversation(umo, cid, create_if_not_exists=False)
+            if conv is None:
+                return
+            raw_hist = getattr(conv, "history", None)
+            if isinstance(raw_hist, str):
+                import json as _json
+
+                history = _json.loads(raw_hist or "[]")
+            elif isinstance(raw_hist, list):
+                history = list(raw_hist)
+            else:
+                return
+            if (
+                len(history) >= 2
+                and isinstance(history[-1], dict)
+                and isinstance(history[-2], dict)
+                and history[-1].get("role") == "assistant"
+                and history[-2].get("role") == "user"
+            ):
+                history = history[:-2]
+                await cm.update_conversation(umo, cid, history=history)
+        except Exception as exc:
+            logger.debug("[BubbleFlow] rollback preempted history skipped for %s: %s", umo, exc)
+
     def _start_typing_task(self, umo: str, event: Any, policy: BubblePolicy) -> None:
         self._stop_typing_task(umo)
         if not policy.send_typing_action:
@@ -248,10 +281,16 @@ class BubbleFlowPlugin(Star):
             elif deadline > 0.0:
                 pending_bare_at.pop(bare_at_key, None)
 
+        same_sender_followup = (
+            channel_type == "group"
+            and bool(sender)
+            and self.coordinator.has_active_sender(umo, sender)
+        )
         if (
             channel_type == "group"
             and getattr(event, "is_at_or_wake_command", None) is False
             and not bare_at_active
+            and not same_sender_followup
         ):
             return
 
@@ -452,9 +491,21 @@ class BubbleFlowPlugin(Star):
                 policy=policy,
                 channel_type=compat.detect_channel_type(event),
             )
+            if decision.stale_token:
+                self._stop_typing_task(umo)
+                result.chain = []
+                compat._call(event, "stop_event")
+                logger.info(
+                    "[BubbleFlow] Dropped stale turn result for %s (token expired or superseded)",
+                    umo,
+                )
+                return
             if decision.preempt:
                 self._stop_typing_task(umo)
                 result.chain = []
+                # Stop the event so AstrBot skips both sending AND saving this
+                # unpublished turn to conversation history (never roll back Turn 0).
+                compat._call(event, "stop_event")
                 logger.info(
                     "[BubbleFlow] Preempted unpublished turn for %s (round=%d, merged=%d)",
                     umo,
@@ -496,6 +547,9 @@ class BubbleFlowPlugin(Star):
             *(Plain(text) for text in planned),
             *plan.trailing,
         ]
+        if not result.chain:
+            await self._release_turn_slot(umo, token, empty_result=True)
+            return
         await self._record_shaping(
             umo,
             token,
